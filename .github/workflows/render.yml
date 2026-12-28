@@ -1,0 +1,176 @@
+name: render-blender-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLENDER_VERSION: "4.5.15"
+  BLENDER_SHA256: "0d2b8bb2efe97e6c8eb57de6b7322f8800e1984e3125b60decca5f6771e4773e"
+  # download.blender.org membalas 403 untuk curl polos (terbukti saat validasi);
+  # mirror resmi OCF dipakai, checksum tetap diverifikasi.
+  BLENDER_URL: "https://mirrors.ocf.berkeley.edu/blender/release/Blender4.5/blender-4.5.15-linux-x64.tar.xz"
+  BLENDER_URL_FALLBACK: "https://download.blender.org/release/Blender4.5/blender-4.5.15-linux-x64.tar.xz"
+
+jobs:
+  render:
+    name: cycles shard ${{ matrix.shard }} (frame ${{ matrix.start }}-${{ matrix.end }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            start: 1
+            end: 12
+          - shard: 2
+            start: 13
+            end: 24
+          - shard: 3
+            start: 25
+            end: 36
+          - shard: 4
+            start: 37
+            end: 48
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Blender
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+
+      - name: Unduh Blender (pin + checksum)
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fL -A "Mozilla/5.0 (X11; Linux x86_64)" --retry 3 -o /tmp/blender.tar.xz "$BLENDER_URL" \
+            || curl -fL -A "Mozilla/5.0 (X11; Linux x86_64)" --retry 3 -o /tmp/blender.tar.xz "$BLENDER_URL_FALLBACK"
+          echo "$BLENDER_SHA256  /tmp/blender.tar.xz" | sha256sum -c -
+          mkdir -p ~/blender
+          tar -xf /tmp/blender.tar.xz -C ~/blender --strip-components=1
+
+      - name: Info mesin + Blender
+        run: |
+          nproc
+          free -h
+          ~/blender/blender --version
+
+      - name: Buat scene prosedural
+        run: ~/blender/blender --background --python make_scene.py -- scene.blend
+
+      - name: Render Cycles CPU frame ${{ matrix.start }}-${{ matrix.end }}
+        run: |
+          set -euo pipefail
+          mkdir -p frames
+          start_ts=$(date +%s)
+          ~/blender/blender --background scene.blend \
+            -o "$PWD/frames/frame_" -F PNG \
+            -s ${{ matrix.start }} -e ${{ matrix.end }} -a
+          end_ts=$(date +%s)
+          elapsed=$((end_ts - start_ts))
+          count=$(ls frames/frame_*.png | wc -l)
+          echo "shard=${{ matrix.shard }} frames=${{ matrix.start }}-${{ matrix.end }} count=$count seconds=$elapsed" \
+            | tee "frames/timing-shard-${{ matrix.shard }}.txt"
+          ls -lh frames/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-shard-${{ matrix.shard }}
+          path: frames/
+          if-no-files-found: error
+          retention-days: 14
+
+  eevee-test:
+    name: eevee 1 frame (uji saja, boleh gagal)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Blender
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+
+      - name: Unduh Blender (pin + checksum)
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fL -A "Mozilla/5.0 (X11; Linux x86_64)" --retry 3 -o /tmp/blender.tar.xz "$BLENDER_URL" \
+            || curl -fL -A "Mozilla/5.0 (X11; Linux x86_64)" --retry 3 -o /tmp/blender.tar.xz "$BLENDER_URL_FALLBACK"
+          echo "$BLENDER_SHA256  /tmp/blender.tar.xz" | sha256sum -c -
+          mkdir -p ~/blender
+          tar -xf /tmp/blender.tar.xz -C ~/blender --strip-components=1
+
+      - name: Buat scene + render Eevee frame 1
+        run: |
+          set -euo pipefail
+          ~/blender/blender --background --python make_scene.py -- scene.blend
+          mkdir -p eevee
+          start_ts=$(date +%s)
+          ~/blender/blender --background scene.blend -E BLENDER_EEVEE_NEXT \
+            -o "$PWD/eevee/frame_" -F PNG -f 1
+          end_ts=$(date +%s)
+          echo "eevee frame=1 seconds=$((end_ts - start_ts))" | tee eevee/timing-eevee.txt
+          ls -lh eevee/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eevee-test
+          path: eevee/
+          if-no-files-found: warn
+          retention-days: 14
+
+  merge:
+    name: gabung MP4 + kontak frame
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: render
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-shard-*
+          path: frames
+          merge-multiple: true
+
+      - name: Susun MP4 + kontak frame + ringkasan waktu
+        run: |
+          set -euo pipefail
+          ls frames/
+          count=$(ls frames/frame_*.png | wc -l)
+          echo "total frame PNG: $count"
+          test "$count" -eq 48
+          mkdir -p out
+          ffmpeg -y -framerate 24 -i frames/frame_%04d.png \
+            -c:v libx264 -pix_fmt yuv420p -crf 18 -preset medium \
+            -movflags +faststart out/blender-actions-test.mp4
+          ffmpeg -y -framerate 24 -i frames/frame_%04d.png \
+            -vf "select='not(mod(n\,6))',scale=180:320,tile=4x2" \
+            -frames:v 1 out/contact-sheet.png
+          cat frames/timing-shard-*.txt | tee out/timing.txt
+          {
+            echo "## Timing render Cycles (720x1280, 48 frame, 24 fps, samples 16)"
+            echo '```'
+            cat out/timing.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          ffprobe -v error -show_entries format=duration,size \
+            -show_entries stream=width,height,r_frame_rate,nb_frames \
+            -of default=noprint_wrappers=1 out/blender-actions-test.mp4
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-test-mp4
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
