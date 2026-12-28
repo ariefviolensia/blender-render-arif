@@ -1,0 +1,5 @@
+*.blend
+frames/
+out/
+eevee/
+__pycache__/
